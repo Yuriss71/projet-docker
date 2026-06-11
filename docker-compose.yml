@@ -1,0 +1,212 @@
+# ════════════════════════════════════════════════════════════════════════════
+# Infrastructure B2 — Architecture complète conteneurisée
+#
+# Services :
+#   lb          — Nginx load balancer (reverse proxy, round-robin, health checks)
+#   web1        — Serveur web primaire   (port 8081)
+#   web2        — Serveur web secondaire (port 8082)
+#   db          — PostgreSQL primaire    (port 5432)
+#   db-replica  — PostgreSQL replica     (streaming replication)
+#   backup      — Serveur Restic chiffré (sauvegardes + cron)
+# ════════════════════════════════════════════════════════════════════════════
+
+networks:
+  infra-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.10.0.0/24
+
+volumes:
+  db-data:
+  db-replica-data:
+  backup-repo:
+  web1-data:
+  web2-data:
+
+services:
+
+  # ── Load Balancer ──────────────────────────────────────────────────────────
+  lb:
+    image: nginx:alpine
+    container_name: infra-lb
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./loadbalancer/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      web1:
+        condition: service_healthy
+      web2:
+        condition: service_healthy
+    networks:
+      infra-net:
+        ipv4_address: 10.10.0.10
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    labels:
+      com.infra-b2.role: "loadbalancer"
+      com.infra-b2.description: "Nginx reverse proxy — répartition de charge"
+
+  # ── Serveur Web 1 ──────────────────────────────────────────────────────────
+  web1:
+    build:
+      context: ./web1
+      dockerfile: Dockerfile
+    container_name: infra-web1
+    restart: unless-stopped
+    ports:
+      - "8081:80"
+    volumes:
+      - web1-data:/usr/share/nginx/html
+    networks:
+      infra-net:
+        ipv4_address: 10.10.0.11
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    labels:
+      com.infra-b2.role: "webserver"
+      com.infra-b2.node: "primary"
+
+  # ── Serveur Web 2 ──────────────────────────────────────────────────────────
+  web2:
+    build:
+      context: ./web2
+      dockerfile: Dockerfile
+    container_name: infra-web2
+    restart: unless-stopped
+    ports:
+      - "8082:80"
+    volumes:
+      - web2-data:/usr/share/nginx/html
+    networks:
+      infra-net:
+        ipv4_address: 10.10.0.12
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    labels:
+      com.infra-b2.role: "webserver"
+      com.infra-b2.node: "secondary"
+
+  # ── Base de données Primaire ───────────────────────────────────────────────
+  db:
+    build:
+      context: ./db
+      dockerfile: Dockerfile
+    container_name: infra-db
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: infradb
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: Admin2024!
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --locale=C"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    command: >
+      postgres
+      -c wal_level=replica
+      -c max_wal_senders=3
+      -c max_replication_slots=3
+      -c wal_keep_size=64MB
+      -c hot_standby=on
+    networks:
+      infra-net:
+        ipv4_address: 10.10.0.20
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d infradb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    labels:
+      com.infra-b2.role: "database"
+      com.infra-b2.node: "primary"
+
+  # ── Réplica PostgreSQL (Streaming Replication) ────────────────────────────
+  db-replica:
+    image: postgres:15-alpine
+    container_name: infra-db-replica
+    restart: unless-stopped
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: Admin2024!
+      PGPASSWORD: replicator_pass
+    volumes:
+      - db-replica-data:/var/lib/postgresql/data
+      - ./db-replica/init-replica.sh:/docker-entrypoint-initdb.d/init-replica.sh:ro
+    networks:
+      infra-net:
+        ipv4_address: 10.10.0.21
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        until pg_isready -h db -p 5432 -U admin; do
+          echo '[REPLICA] Attente primaire...'; sleep 2;
+        done;
+        if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+          echo '[REPLICA] Clonage depuis le primaire...';
+          rm -rf /var/lib/postgresql/data/*;
+          PGPASSWORD=Admin2024! pg_basebackup -h db -U admin -D /var/lib/postgresql/data -P --wal-method=stream -R || echo '[REPLICA] pg_basebackup échoué - démarrage standalone';
+        fi;
+        docker-entrypoint.sh postgres -c hot_standby=on
+      "
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    labels:
+      com.infra-b2.role: "database"
+      com.infra-b2.node: "replica"
+
+  # ── Serveur de Sauvegarde (Restic) ────────────────────────────────────────
+  backup:
+    build:
+      context: ./backup
+      dockerfile: Dockerfile
+    container_name: infra-backup
+    restart: unless-stopped
+    environment:
+      RESTIC_PASSWORD: "ResticSecret2024!"
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: Admin2024!
+      TZ: Europe/Paris
+    volumes:
+      - backup-repo:/backup/repo
+      - web1-data:/data/web/web1:ro
+      - web2-data:/data/web/web2:ro
+    networks:
+      infra-net:
+        ipv4_address: 10.10.0.30
+    depends_on:
+      db:
+        condition: service_healthy
+    labels:
+      com.infra-b2.role: "backup"
+      com.infra-b2.description: "Restic chiffré — sauvegarde toutes les heures"

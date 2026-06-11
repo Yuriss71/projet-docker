@@ -1,0 +1,7 @@
+.env
+.ssh-keys/
+*.pem
+*.key
+backup/repo/
+/tmp/
+*.log
